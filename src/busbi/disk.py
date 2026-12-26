@@ -23,6 +23,8 @@ from . import Error
 SECTOR = 512
 ALIGN = 2048  # sectors; also leaves the gap that holds GRUB for BIOS
 LABEL = "BUSBI"
+BOOT_LABEL = "BUSBI-BOOT"
+BOOT_SECTORS = 64 * 2048
 PATH = os.environ.get("PATH", "") + ":/usr/sbin:/sbin"
 
 GRUB_BIOS = Path("/usr/lib/grub/i386-pc")
@@ -37,21 +39,27 @@ EFI_FILES = {
 # Debian's signed GRUB looks for its configuration here, on its own partition.
 EFI_CONFIG = "EFI/debian/grub.cfg"
 
-# Extra partitions: MBR type, and the command to format them.
+# File systems: MBR type, and the command to make one.  All but the vfat and exfat
+# ones, which know no owners, have to be told to belong to the user.
 FORMATS: dict[str, tuple[str, list[str]]] = {
-    "ext4": ("83", ["mkfs.ext4", "-q", "-F", "-E", "root_owner={owner}", "-L", "{label}"]),
-    "luks": ("83", []),
-    "btrfs": ("83", ["mkfs.btrfs", "-q", "-f", "-L", "{label}"]),
-    "xfs": ("83", ["mkfs.xfs", "-q", "-f", "-L", "{label}"]),
-    "exfat": ("07", ["mkfs.exfat", "-L", "{label}"]),
+    "exfat": ("07", ["mkfs.exfat", "-q", "-L", "{label}"]),
     "vfat": ("0c", ["mkfs.vfat", "-F", "32", "-n", "{label}"]),
+    "ext4": ("83", ["mkfs.ext4", "-q", "-F", "-E", "root_owner={uid}:{gid}", "-L", "{label}"]),
+    "btrfs": ("83", ["mkfs.btrfs", "-q", "-f", "--rootdir", "{tmp}/root", "-L", "{label}"]),
+    "xfs": ("83", ["mkfs.xfs", "-q", "-f", "-p", "{tmp}/xfs", "-L", "{label}"]),
+    "luks": ("83", []),
     "none": ("83", []),
 }
 LABEL_MAX = {"vfat": 11, "exfat": 11, "xfs": 12, "ext4": 16, "luks": 16}
 
+# What can hold the ISOs.
+ISO_FORMATS = ("exfat", "vfat", "ext4", "btrfs", "xfs")
+ISO_FORMAT = "exfat"
+OWNERLESS = ("exfat", "vfat")
+
 
 class Part(NamedTuple):
-    """An extra partition to make."""
+    """A partition to make."""
     fstype: str
     sectors: int
     label: str
@@ -169,10 +177,15 @@ def disk(device: str) -> dict:
     return node
 
 
+def sticks() -> list[dict]:
+    """Describe the hot-plug disks."""
+    return [node for node in _lsblk() if _pluggable(node)]
+
+
 def find_partition(device: str | None) -> str:
-    """Find the data partition of a stick, given its disk, that or nothing."""
+    """Find the ISO partition of a stick, given its disk, that or nothing."""
     if device is None:
-        found = [part["path"] for node in _lsblk() if _pluggable(node)
+        found = [part["path"] for node in sticks()
                  for part in node.get("children", []) if part["label"] == LABEL]
         if len(found) != 1:
             raise Error(f"found {len(found)} partitions labeled {LABEL} on USB disks, "
@@ -189,6 +202,32 @@ def disk_of(node: str) -> str:
     return call(["lsblk", "-n", "-d", "-o", "PKNAME", "-p", node], capture=True).strip()
 
 
+def boot_number(device: str) -> int:
+    """Tell which partition of a stick has GRUB: its own, or that of the ISOs."""
+    parts = _lsblk(device)[0].get("children", [])
+    return 2 if len(parts) > 1 and parts[1]["label"] == BOOT_LABEL else 1
+
+
+def mount_of(node: str) -> str | None:
+    """Tell where a partition is mounted, if it is."""
+    return next(iter(_mounts(_lsblk(node)[0])), None)
+
+
+def sync(top: Path) -> None:
+    """Wait until all that was written to a mounted file system is on its disk."""
+    call(["sync", "-f", str(top)])
+
+
+def format_of(node: str) -> str | None:
+    """Tell the file system on a partition."""
+    return _lsblk(node)[0]["fstype"]
+
+
+def fstype(top: Path) -> str:
+    """Tell the file system that a directory is on."""
+    return call(["findmnt", "-n", "-o", "FSTYPE", "-T", str(top)], capture=True).strip()
+
+
 def partition(device: str, number: int) -> str:
     """Name a partition as the kernel does: sda1, mmcblk0p1."""
     return f"{device}{'p' if device[-1].isdigit() else ''}{number}"
@@ -197,17 +236,28 @@ def partition(device: str, number: int) -> str:
 # Making the stick
 
 
-def layout(sectors: int, parts: list[Part]) -> list[tuple[int, int, str]]:
-    """Return start, size and MBR type for the data and then extra partitions."""
-    if len(parts) > 3:
-        raise Error("at most 3 extra partitions are possible")
+def plan(sectors: int, iso_format: str, extra: list[Part]) -> list[Part]:
+    """List all partitions to make on a disk: for ISOs, to boot, and extra ones.
+
+    UEFI firmware can only read vfat, and so can GRUB until it has its modules.
+    So any other file system for the ISOs needs a vfat partition for GRUB too.
+    """
+    boot = [] if iso_format == "vfat" else [Part("vfat", BOOT_SECTORS, BOOT_LABEL)]
+    if len(boot) + len(extra) > 3:
+        raise Error(f"at most {3 - len(boot)} extra partitions are possible")
     end = min(sectors, 2**32) // ALIGN * ALIGN
-    data = end - ALIGN - sum(part.sectors for part in parts)
-    if data < 2048 * 1024:
+    room = end - ALIGN - sum(part.sectors for part in (*boot, *extra))
+    if room < 2048 * 1024:
         raise Error("this leaves less than 1 GiB for the ISO partition")
-    table, start = [(ALIGN, data, "0c")], ALIGN + data
+    return [Part(iso_format, room, LABEL), *boot, *extra]
+
+
+def layout(parts: list[Part]) -> list[tuple[int, int, str]]:
+    """Return start, size and MBR type for each partition."""
+    table, start = [], ALIGN
     for part in parts:
-        table.append((start, part.sectors, FORMATS[part.fstype][0]))
+        kind = "ef" if part.label == BOOT_LABEL else FORMATS[part.fstype][0]
+        table.append((start, part.sectors, kind))
         start += part.sectors
     return table
 
@@ -219,8 +269,11 @@ def table_script(table: list[tuple[int, int, str]]) -> str:
     return "label: dos\n" + "\n".join(lines) + "\n"
 
 
-def bios_images(folder: Path) -> tuple[Path, Path]:
-    """Make the boot sector code, and the GRUB core that follows it on disk."""
+def bios_images(folder: Path, number: int) -> tuple[Path, Path]:
+    """Make the boot sector code, and the GRUB core that follows it on disk.
+
+    The number is of the vfat partition with the rest of GRUB.
+    """
     boot, core = folder / "boot.img", folder / "core.img"
     code = bytearray((GRUB_BIOS / "boot.img").read_bytes()[:440])
     # As grub-install does for hard disks, trust 0x80 rather than the drive
@@ -230,35 +283,56 @@ def bios_images(folder: Path) -> tuple[Path, Path]:
         code[0x66:0x68] = b"\x90\x90"
     boot.write_bytes(code)
     call(["grub-mkimage", "-O", "i386-pc", "-d", str(GRUB_BIOS), "-o", str(core),
-          "-p", "(,msdos1)/boot/grub", "biosdisk", "part_msdos", "fat"])
+          "-p", f"(,msdos{number})/boot/grub", "biosdisk", "part_msdos", "fat"])
     if core.stat().st_size > (ALIGN - 1) * SECTOR:
         raise Error("the GRUB core image does not fit before the first partition")
     return boot, core
 
 
-def _bios_commands(device: str, folder: Path) -> list[list[str]]:
-    boot, core = bios_images(folder)
+def _bios_commands(device: str, number: int, folder: Path) -> list[list[str]]:
+    boot, core = bios_images(folder, number)
     dd = ["dd", f"of={device}", "conv=notrunc,fsync", "status=none"]
     return [[*dd, f"if={boot}", "bs=440", "count=1"],
             [*dd, f"if={core}", "bs=512", "seek=1"]]
 
 
-def _install_bios(device: str, runner: Runner) -> None:
+def _install_bios(device: str, number: int, runner: Runner) -> None:
     with tempfile.TemporaryDirectory(prefix="busbi-") as tmp:
-        runner.run(*_bios_commands(device, Path(tmp)))
+        runner.run(*_bios_commands(device, number, Path(tmp)))
 
 
-def update_bios(device: str, runner: Runner) -> None:
+def update_bios(device: str, number: int, runner: Runner) -> None:
     """Write GRUB for BIOS ahead of the first partition of a finished stick."""
     first = _extent(partition(device, 1))
     if first is None or first[0] < ALIGN:
         raise Error(f"{device} was not made by busbi, there is no room for GRUB")
-    _install_bios(device, runner)
-    _wait_for_partitions(device, [first], runner)
+    extents = [_extent(partition(device, n)) for n in range(1, number + 1)]
+    _install_bios(device, number, runner)
+    _wait_for_partitions(device, [e for e in extents if e], runner)
 
 
-def install_files(top: Path) -> None:
-    """Copy GRUB's files, and GRUB for UEFI, to a stick mounted at top."""
+# The menu of a separate boot partition.  It hands over to the one that busbi
+# keeps with the ISOs, in the first partition of the same disk.
+BOOT_MENU = """\
+regexp --set=1:busbi_disk '^([^,]+),' "$root"
+if [ -f "($busbi_disk,msdos1)/boot/grub/grub.cfg" ]; then
+    set root="$busbi_disk,msdos1"
+    configfile "($root)/boot/grub/grub.cfg"
+else
+    echo 'GRUB can not read the partition with the ISOs.'
+    echo 'If it is exFAT, turn off Secure Boot in the settings of this computer.'
+    echo 'They open in 30 seconds, or when you press Escape.'
+    sleep --interruptible 30
+    fwsetup
+fi
+"""
+
+
+def install_files(top: Path, separate: bool) -> None:
+    """Copy GRUB's files, and GRUB for UEFI, to a partition mounted at top.
+
+    It is either separate from the one with the ISOs or the same.
+    """
     copies = {source: top / target for source, target in EFI_FILES.items()}
     copies[GRUB_FONT] = top / "boot/grub/fonts" / GRUB_FONT.name
     for modules in (GRUB_BIOS, GRUB_EFI):
@@ -268,6 +342,8 @@ def install_files(top: Path) -> None:
     for folder in {config.parent, *(target.parent for target in copies.values())}:
         folder.mkdir(parents=True, exist_ok=True)
     config.write_text("set prefix=($root)/boot/grub\nconfigfile $prefix/grub.cfg\n")
+    if separate:
+        (top / "boot/grub/grub.cfg").write_text(BOOT_MENU)
     # udisks mounts vfat such that each close of a new file sleeps for 0.1 s.
     # That is a minute in all, unless the files are written side by side.
     with ThreadPoolExecutor(32) as pool:
@@ -336,6 +412,12 @@ def _udisks_call(path: str, method: str, *args: str) -> None:
           "org.freedesktop.UDisks2.Block", method, *args], capture=True)
 
 
+def _udisks_format(node: str, part: Part) -> None:
+    """Make a file system that belongs to the user, where only udisks may."""
+    _udisks_call(_udisks_object(node), "Format", "sa{sv}", part.fstype, "2",
+                 "label", "s", part.label, "take-ownership", "b", "true")
+
+
 def _format_luks(node: str, part: Part, runner: Runner) -> None:
     """Make an ext4 file system in a LUKS container.
 
@@ -345,7 +427,7 @@ def _format_luks(node: str, part: Part, runner: Runner) -> None:
             "--verify-passphrase", "--label", part.label, node]
     if not runner.rootless:
         name = f"busbi-{Path(node).name}"
-        ext4 = _mkfs(part._replace(fstype="ext4"), f"/dev/mapper/{name}")
+        ext4 = _mkfs(part._replace(fstype="ext4"), f"/dev/mapper/{name}", Path())
         print(f"\nChoose a passphrase for {node}, then repeat it to open it.")
         runner.run(make, ["cryptsetup", "open", node, name], ext4,
                    ["cryptsetup", "close", name])
@@ -362,33 +444,42 @@ def _format_luks(node: str, part: Part, runner: Runner) -> None:
     if done.returncode or not match:
         raise Error(f"could not open {node}")
     try:
-        _udisks_call(_udisks_object(match[1]), "Format", "sa{sv}", "ext4", "2",
-                     "label", "s", part.label, "take-ownership", "b", "true")
+        _udisks_format(match[1], part._replace(fstype="ext4"))
     finally:
         call(["udisksctl", "lock", "-b", node], capture=True)
 
 
-def _mkfs(part: Part, node: str) -> list[str]:
-    values = {"label": part.label, "owner": "{}:{}".format(*owner())}
+def _mkfs(part: Part, node: str, tmp: Path) -> list[str]:
+    uid, gid = owner()
+    if part.fstype == "btrfs":
+        (tmp / "root").mkdir(exist_ok=True)
+        os.chown(tmp / "root", uid, gid)
+    if part.fstype == "xfs":  # a "prototype": two ignored lines and the top directory
+        (tmp / "xfs").write_text(f"none\n0 0\nd--755 {uid} {gid}\n$\n")
+    values = {"label": part.label, "uid": uid, "gid": gid, "tmp": tmp}
     return [arg.format(**values) for arg in FORMATS[part.fstype][1]] + [node]
 
 
-def make(device: str, sectors: int, parts: list[Part], runner: Runner) -> None:
+def make(device: str, parts: list[Part], runner: Runner) -> None:
     """Partition and format a disk, and make it boot GRUB on BIOS."""
-    table = layout(sectors, parts)
+    table = layout(parts)
     sfdisk = ["sfdisk", "--quiet", "--wipe", "always", "--wipe-partitions", "always"]
     if runner.rootless:  # only root may make the kernel read the table, but udev will
         sfdisk += ["--no-reread", "--no-tell-kernel"]
     runner.run([*sfdisk, device], stdin=table_script(table))
-    _install_bios(device, runner)
+    _install_bios(device, 2 if parts[0].fstype != "vfat" else 1, runner)
     _wait_for_partitions(device, [(start, size) for start, size, _ in table], runner)
-    plain = [_mkfs(Part("vfat", 0, LABEL), partition(device, 1))]
-    plain += [_mkfs(part, partition(device, number))
-              for number, part in enumerate(parts, 2) if FORMATS[part.fstype][1]]
-    runner.run(*plain)
-    for number, part in enumerate(parts, 2):
+    nodes = [(partition(device, number), part) for number, part in enumerate(parts, 1)]
+    # Even with write access to a device mkfs.xfs insists on being root.
+    by_udisks = ("xfs",) if runner.rootless else ()
+    with tempfile.TemporaryDirectory(prefix="busbi-") as tmp:
+        runner.run(*(_mkfs(part, node, Path(tmp)) for node, part in nodes
+                     if FORMATS[part.fstype][1] and part.fstype not in by_udisks))
+    for node, part in nodes:
+        if part.fstype in by_udisks:
+            _udisks_format(node, part)
         if part.fstype == "luks":
-            _format_luks(partition(device, number), part, runner)
+            _format_luks(node, part, runner)
 
 
 # Mounting
@@ -411,10 +502,7 @@ def _unmount(node: str, mount: str, runner: Runner) -> None:
 @contextlib.contextmanager
 def mounted(node: str, runner: Runner) -> Iterator[Path]:
     """Mount a partition, unless it is already, for the current user."""
-    def current() -> str | None:
-        return next(iter(_mounts(_lsblk(node)[0])), None)
-
-    mount, made = current(), None
+    mount, made = mount_of(node), None
     ours = mount is None
     if ours:
         if runner.rootless:
@@ -422,14 +510,16 @@ def mounted(node: str, runner: Runner) -> Iterator[Path]:
             try:
                 call(["udisksctl", "mount", "-b", node], capture=True)
             except Error:
-                if current() is None:  # else the desktop was faster
+                if mount_of(node) is None:  # else the desktop was faster
                     raise
                 ours = False
         else:
             made = tempfile.mkdtemp(prefix="busbi-")
             uid, gid = owner()
-            runner.run(["mount", "-o", f"uid={uid},gid={gid}", node, made])
-        mount = current()
+            options = (["-o", f"uid={uid},gid={gid}"]
+                       if format_of(node) in OWNERLESS else [])
+            runner.run(["mount", *options, node, made])
+        mount = mount_of(node)
         if mount is None:
             raise Error(f"{node} did not get mounted")
     try:

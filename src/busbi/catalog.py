@@ -34,6 +34,11 @@ class Distro(NamedTuple):
     title: str
     pattern: str
     find: Callable[[str], Release]
+    casper: bool = False  # the live system of Ubuntu and its kin
+
+
+NO_EXFAT = ("Ubuntu, Mint and their kin can not boot from an ISO on exFAT, "
+            "it takes a stick made with --fs vfat or --fs ext4")
 
 
 def _open(url: str, headers: dict[str, str] | None = None):
@@ -127,26 +132,30 @@ def _ubuntu(flavor: str):
                       _LTS, "release/SHA256SUMS")
 
 
-# Only ISOs that fit in vfat's 4 GiB file size limit are worth listing.  That
-# leaves out for example the main Ubuntu and Xubuntu desktops.
 CATALOG: dict[str, Distro] = {
     **{f"debian-{name.lower()}": Distro(
         f"Debian Live {name}",
         rf"debian-live-([\d.]+)-amd64-{name.lower()}\.iso", _DEBIAN)
        for name in ("Standard", "Xfce", "GNOME", "KDE", "Cinnamon", "MATE",
                     "LXQt", "LXDE")},
+    "ubuntu": Distro(
+        "Ubuntu LTS", r"ubuntu-([\d.]+)-desktop-amd64\.iso",
+        _versioned("https://releases.ubuntu.com/", _LTS, "SHA256SUMS"), casper=True),
     "ubuntu-server": Distro(
         "Ubuntu Server LTS", r"ubuntu-([\d.]+)-live-server-amd64\.iso",
-        _versioned("https://releases.ubuntu.com/", _LTS, "SHA256SUMS")),
+        _versioned("https://releases.ubuntu.com/", _LTS, "SHA256SUMS"), casper=True),
+    "xubuntu": Distro(
+        "Xubuntu LTS", r"xubuntu-([\d.]+)-desktop-amd64\.iso",
+        _ubuntu("xubuntu"), casper=True),
     "xubuntu-minimal": Distro(
         "Xubuntu Minimal LTS", r"xubuntu-([\d.]+)-minimal-amd64\.iso",
-        _ubuntu("xubuntu")),
+        _ubuntu("xubuntu"), casper=True),
     "lubuntu": Distro(
         "Lubuntu LTS", r"lubuntu-([\d.]+)-desktop-amd64\.iso",
-        _ubuntu("lubuntu")),
+        _ubuntu("lubuntu"), casper=True),
     **{f"mint-{name.lower()}": Distro(
         f"Linux Mint {name}",
-        rf"linuxmint-([\d.]+)-{name.lower()}-64bit\.iso", _MINT)
+        rf"linuxmint-([\d.]+)-{name.lower()}-64bit\.iso", _MINT, casper=True)
        for name in ("Cinnamon", "MATE", "Xfce")},
     **{f"fedora-{key}": Distro(
         f"Fedora {name}",

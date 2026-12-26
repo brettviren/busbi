@@ -1,13 +1,13 @@
 # Bootable USB images
 
 `busbi` provisions a USB stick that boots a choice of Linux live ISOs from one
-GRUB menu, on both BIOS and UEFI computers.  The ISOs are plain files in a vfat
+GRUB menu, on both BIOS and UEFI computers.  The ISOs are plain files in an exFAT
 partition that also serves as ordinary storage.  Further partitions, including
 encrypted ones, can be made for use from the computer's own OS or from a booted
 ISO.
 
-It runs on Debian 13 (amd64), needs only Debian packages and, once the host is
-configured, no root.
+It runs on Debian 13 (amd64), uses only programs packaged by Debian and, once the
+host is configured, no root.
 
 ## Quick start
 
@@ -18,6 +18,7 @@ busbi list                  # the supported ISOs
 
 busbi init /dev/sdX debian-xfce grml-small                          # ERASES the stick
 busbi init /dev/sdX arch --part ext4:20G:work --part luks:10G:secret
+busbi init --fs ext4 /dev/sdX ubuntu mint-xfce debian-gnome         # not on exFAT, see below
 
 busbi add fedora-xfce ~/Downloads/other.iso
 busbi remove grml-small
@@ -42,12 +43,32 @@ minutes.
 ## Install
 
 From this directory, `uv tool install .` installs the `busbi` command, or
-`uv run busbi` runs it in place.  It uses nothing outside the Python standard
-library, so the host's own Python works too:
+`uv run busbi` runs it in place.
 
 ```sh
-PYTHONPATH=src python3 -m busbi --help
+busbi completions -i          # TAB completion for the current shell (bash or fish)
+busbi completions -s zsh      # or print the code; see busbi completions -h
 ```
+
+Completion knows the supported ISOs that suit your stick, the ISOs on it when it
+is mounted, the USB disks plugged in and the kinds of partitions.
+
+## Choosing a file system
+
+`busbi init --fs FORMAT` sets the file system for the ISOs.
+
+| `--fs`  | ISOs over 4 GiB | Ubuntu, Mint | Secure Boot | Windows, macOS |
+|---------|-----------------|--------------|-------------|----------------|
+| `exfat` (default) | yes   | **no**       | **no**      | yes            |
+| `vfat`  | **no**          | yes          | yes         | yes            |
+| `ext4`, `btrfs`, `xfs` | yes | yes        | yes         | no             |
+
+- Ubuntu, its flavors and Mint can not find their ISO on exFAT.  `busbi` refuses
+  to put them there.
+- Debian's GRUB, as signed for Secure Boot, can not read exFAT.  It then says so
+  and offers the firmware settings, where Secure Boot can be turned off.
+- With Secure Boot on, only ISOs with a kernel signed by Debian boot: Debian and
+  Grml.
 
 ## Rootless use
 
@@ -55,7 +76,7 @@ By default `busbi` does everything as you.  That needs some packages and write
 access to USB disks.  Run this once as root (`busbi setup` prints it too):
 
 ```sh
-apt install fdisk dosfstools e2fsprogs udisks2 polkitd cryptsetup-bin \
+apt install fdisk dosfstools exfatprogs e2fsprogs udisks2 polkitd cryptsetup-bin \
     grub-common grub-pc-bin grub-efi-amd64-bin grub-efi-amd64-signed shim-signed
 ```
 
@@ -70,8 +91,7 @@ udevadm trigger --subsystem-match=block --action=change
 
 These packages do not change how the host itself boots.  Mounting needs no
 configuration, as Debian lets the user at the desktop mount removable disks.
-Extra partitions of type btrfs, xfs or exfat also need `btrfs-progs`,
-`xfsprogs` or `exfatprogs`.
+Partitions of type btrfs or xfs also need `btrfs-progs` or `xfsprogs`.
 
 The rule lets any program you run overwrite **any** USB disk, including an
 external backup disk.  To limit it to one stick, add a match on its serial
@@ -126,13 +146,17 @@ are still done as you.  `--as` works with every command that uses the stick.
 
 | Partition | Content |
 |-----------|---------|
-| 1         | vfat, label `BUSBI`: `iso/`, GRUB in `boot/` and `EFI/`, and whatever you like |
-| 2 to 4    | from `--part FORMAT:SIZE[:LABEL]` |
+| 1         | label `BUSBI`: the ISOs in `iso/`, the menu in `boot/`, and whatever you like |
+| 2         | vfat, 64 MiB, label `BUSBI-BOOT`: GRUB |
+| 3 and 4   | from `--part FORMAT:SIZE[:LABEL]` |
 
-`FORMAT` is `ext4`, `luks` (ext4 inside LUKS2), `btrfs`, `xfs`, `exfat`, `vfat`
-or `none`.  Sizes are like `500M` or `20G`, and partition 1 gets what they
-leave.  The top directory of an ext4 or luks partition belongs to you; on btrfs
-and xfs it belongs to root.
+UEFI firmware starts GRUB from the vfat partition, as it can not read others.
+With `--fs vfat` partition 1 serves for that too, so there is no `BUSBI-BOOT` and
+room for a third `--part`.
+
+`FORMAT` is any of the above, `luks` (ext4 inside LUKS2) or `none`.  Sizes are like
+`500M` or `20G`, and partition 1 gets what they leave.  The top directory of each
+file system belongs to you.
 
 ## The GRUB menu
 
@@ -141,18 +165,14 @@ makers provide: safe graphics, copy to RAM, serial console and so on.  `busbi`
 corrects menus that do not tell the live system where its ISO is, as for Fedora.
 To change boot arguments for once, press `e` on an entry.
 
-To add entries or settings of your own put them in `boot/grub/custom.cfg` on the
-stick.  `busbi` never touches that file.
+To add entries or settings of your own put them in `boot/grub/custom.cfg` on
+partition 1.  `busbi` never touches that file.
 
 After upgrading GRUB on the host, `busbi update --grub` brings the stick up to
 the same version.  This is optional.
 
 ## Limits
 
-- **4 GiB per ISO**, as that is the largest file vfat can hold.  This rules out
-  the main Ubuntu and Xubuntu desktop ISOs.
-- **Secure Boot** works for ISOs with a kernel signed by Debian: Debian and
-  Grml.  For others turn Secure Boot off in the firmware.
 - **Installer entries** in an ISO's menu may not work, as many installers expect
   to be on a real CD or a stick of their own.  Where the live system has an
   installer, start it from there.

@@ -9,8 +9,7 @@ authors = [
     { name = "Brett Viren" }
 ]
 requires-python = ">=3.13"
-# Standard library only, so that it also runs with the host's own python3.
-dependencies = []
+dependencies = ["click>=8.4.2"]
 
 [project.scripts]
 busbi = "busbi.cli:main"
@@ -26,3 +25,4 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]

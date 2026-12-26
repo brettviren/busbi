@@ -8,7 +8,7 @@ from . import Error, disk
 
 # Program or file, and the Debian package that has it.
 NEEDS = {
-    "lsblk": "util-linux", "sfdisk": "fdisk", "udevadm": "udev",
+    "lsblk": "util-linux", "findmnt": "mount", "sfdisk": "fdisk", "udevadm": "udev",
     "mkfs.vfat": "dosfstools", "mkfs.ext4": "e2fsprogs",
     "grub-mkimage": "grub-common", str(disk.GRUB_FONT): "grub-common",
     str(disk.GRUB_BIOS / "boot.img"): "grub-pc-bin",
@@ -23,7 +23,7 @@ NEEDS_FORMAT = {"luks": ("cryptsetup", "cryptsetup-bin"),
                 "exfat": ("mkfs.exfat", "exfatprogs")}
 
 PACKAGES = """\
-apt install fdisk dosfstools e2fsprogs udisks2 polkitd cryptsetup-bin \\
+apt install fdisk dosfstools exfatprogs e2fsprogs udisks2 polkitd cryptsetup-bin \\
     grub-common grub-pc-bin grub-efi-amd64-bin grub-efi-amd64-signed shim-signed
 """
 

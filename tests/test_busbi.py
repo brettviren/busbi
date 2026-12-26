@@ -1,4 +1,5 @@
 import io
+import shutil
 import struct
 from pathlib import Path
 
@@ -124,7 +125,7 @@ def test_update_follows_the_iso_files(tmp_path, capsys):
     (folder / "has space.iso").write_bytes(good)
     (folder / "partial.iso.part").write_bytes(good)
 
-    assert menu.update(tmp_path) == ["Fedora Xfce 45-1.4", "Lubuntu LTS 26.04.1"]
+    assert menu.update(tmp_path, "vfat") == ["Fedora Xfce 45-1.4", "Lubuntu LTS 26.04.1"]
     warnings = capsys.readouterr().err
     assert "junk.iso" in warnings and "has space.iso" in warnings
     text = (tmp_path / "boot/grub/grub.cfg").read_text()
@@ -134,26 +135,57 @@ def test_update_follows_the_iso_files(tmp_path, capsys):
     assert "iso-scan/filename=${iso_path}" in fixed.read_text()
 
     (folder / fedora).unlink()
-    assert menu.update(tmp_path) == ["Lubuntu LTS 26.04.1"]
+    assert menu.update(tmp_path, "vfat") == ["Lubuntu LTS 26.04.1"]
     assert not fixed.exists()
 
 
-def test_layout_fills_the_disk_in_order():
-    parts = [disk.parse_part("ext4:20G:work"), disk.parse_part("luks:500M")]
-    table = disk.layout(242147328, parts)
-    assert [kind for *_, kind in table] == ["0c", "83", "83"]
+SECTORS = 242147328
+
+
+@pytest.mark.parametrize("iso_format, labels, kinds", [
+    ("exfat", ["BUSBI", "BUSBI-BOOT", "work", "luks"], ["07", "ef", "83", "83"]),
+    ("vfat", ["BUSBI", "work", "luks"], ["0c", "83", "83"]),
+    ("ext4", ["BUSBI", "BUSBI-BOOT", "work", "luks"], ["83", "ef", "83", "83"]),
+])
+def test_partitions_fill_the_disk_in_order(iso_format, labels, kinds):
+    extra = [disk.parse_part("ext4:20G:work"), disk.parse_part("luks:500M")]
+    parts = disk.plan(SECTORS, iso_format, extra)
+    table = disk.layout(parts)
+    assert [part.label for part in parts] == labels
+    assert [kind for *_, kind in table] == kinds
     assert table[0][0] == 2048
     for (start, size, _), (following, *_) in zip(table, table[1:]):
         assert start + size == following and following % 2048 == 0
-    assert sum(table[-1][:2]) <= 242147328
+    assert SECTORS - 2048 < sum(table[-1][:2]) <= SECTORS
+
+
+def test_too_much_for_the_disk():
+    extra = [disk.parse_part("ext4:1G")]
     with pytest.raises(Error, match="less than 1 GiB"):
-        disk.layout(4_000_000, parts)
+        disk.plan(4_000_000, "exfat", extra)
+    with pytest.raises(Error, match="at most 2"):
+        disk.plan(SECTORS, "exfat", extra * 3)
     with pytest.raises(Error, match="at most 3"):
-        disk.layout(242147328, parts * 2)
+        disk.plan(SECTORS, "vfat", extra * 4)
+    assert len(disk.plan(SECTORS, "vfat", extra * 3)) == 4
+
+
+@pytest.mark.parametrize("name", [name for name in disk.FORMATS if name not in ("luks", "none")])
+def test_file_systems_can_be_made(name, tmp_path):
+    """Run the real programs on a file."""
+    image = tmp_path / "image"
+    with image.open("wb") as fobj:
+        fobj.truncate(400 << 20)
+    command = disk._mkfs(disk.Part(name, 0, "work"), str(image), tmp_path)
+    if not shutil.which(command[0], path=disk.PATH):
+        pytest.skip(f"no {command[0]}")
+    disk.call(command, capture=True)
+    out = disk.call(["blkid", "-p", "-o", "value", "-s", "TYPE", str(image)], capture=True)
+    assert out.strip() == name
 
 
 @pytest.mark.parametrize("text", ["ext4", "ext4:20", "ntfs:2G", "ext4:2G:a b",
-                                  "vfat:2G:much-too-long", "ext4:1M"])
+                                  "vfat:2G:much-too-long", "exfat:2G:much-too-long", "ext4:1M"])
 def test_bad_partitions(text):
     with pytest.raises(Error):
         disk.parse_part(text)
@@ -162,6 +194,15 @@ def test_bad_partitions(text):
 def test_partition_names():
     assert disk.partition("/dev/sda", 1) == "/dev/sda1"
     assert disk.partition("/dev/mmcblk0", 2) == "/dev/mmcblk0p2"
+
+
+def test_casper_is_left_out_on_exfat(tmp_path, capsys):
+    (tmp_path / "iso").mkdir()
+    (tmp_path / "iso/ubuntu-26.04-desktop-amd64.iso").write_bytes(make_iso({
+        "/casper/vmlinuz": "", "/boot/grub/loopback.cfg": "linux /casper/vmlinuz $iso_path\n"}))
+    assert menu.update(tmp_path, "exfat") == []
+    assert "--fs vfat" in capsys.readouterr().err
+    assert menu.update(tmp_path, "ext4") == ["Ubuntu LTS 26.04"]
 
 
 def test_lsblk_nests_partitions():

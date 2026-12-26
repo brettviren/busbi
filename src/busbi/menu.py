@@ -116,7 +116,7 @@ def isos(top: Path) -> list[Path]:
                   key=lambda p: p.name.lower())
 
 
-def update(top: Path) -> list[str]:
+def update(top: Path, fstype: str) -> list[str]:
     """Rewrite the menu of a stick mounted at top.  Return the titles in it."""
     menus = top / MENU_DIR
     menus.mkdir(parents=True, exist_ok=True)
@@ -132,6 +132,7 @@ def update(top: Path) -> list[str]:
         try:
             with path.open("rb") as fobj:
                 iso = Iso(fobj)
+                casper = iso.exists("/casper")
                 menu = next(filter(iso.exists, ISO_MENUS), None)
                 fixed, changed = corrected(iso, menu) if menu else ("", False)
         except (IsoError, OSError) as err:
@@ -139,6 +140,9 @@ def update(top: Path) -> list[str]:
             continue
         if menu is None:
             skip("it has no GRUB menu")
+            continue
+        if casper and fstype == "exfat":
+            skip(catalog.NO_EXFAT)
             continue
         if changed:
             name = path.name + ".cfg"
