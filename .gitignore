@@ -1,0 +1,4 @@
+.kata.local.toml
+__pycache__/
+*.egg-info/
+dist/

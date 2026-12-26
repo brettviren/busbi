@@ -1,0 +1,28 @@
+[project]
+name = "busbi"
+version = "0.1.0"
+description = "Provision a USB stick that boots a choice of Linux live ISOs"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Brett Viren" }
+]
+requires-python = ">=3.13"
+# Standard library only, so that it also runs with the host's own python3.
+dependencies = []
+
+[project.scripts]
+busbi = "busbi.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
