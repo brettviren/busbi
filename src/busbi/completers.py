@@ -62,9 +62,9 @@ def _format(ctx: click.Context) -> str | None:
 @completer
 def complete_new_iso(ctx, incomplete):
     """ISOs of the catalog that can work on the stick, and ISO files here."""
-    exfat = _format(ctx) == "exfat"
+    iso_format = _format(ctx)
     known = [(name, text) for name, text in _catalog()
-             if not (exfat and catalog.CATALOG[name].casper)]
+             if iso_format not in catalog.CATALOG[name].not_on]
     return [*known, *((path.name, "file here") for path in sorted(Path().glob("*.iso")))]
 
 

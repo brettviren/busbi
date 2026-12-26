@@ -1,4 +1,6 @@
+import contextlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,6 +12,7 @@ from click.testing import CliRunner
 
 from busbi import Error, catalog, disk, host
 from busbi.cli import choose, cli
+from test_busbi import make_iso
 
 SDX = {"name": "sdx", "path": "/dev/sdx", "type": "disk", "size": 64 * 10**9, "tran": "usb",
        "hotplug": True, "ro": False, "model": "Fast Stick ", "fstype": None, "label": None,
@@ -52,6 +55,8 @@ def test_new_isos_suit_the_file_system(stick):
     exfat = complete("init", "/dev/sdx")
     assert exfat["arch"] == "Arch Linux" and "mine.iso" in exfat and "ubuntu" not in exfat
     assert "ubuntu" in complete("init", "--fs", "ext4", "/dev/sdx")
+    btrfs = complete("init", "--fs", "btrfs", "/dev/sdx")
+    assert "alma-gnome" in btrfs and "alma9-gnome" not in btrfs
     assert "arch" not in complete("init", "/dev/sdx", "arch")
     assert "ubuntu" not in complete("add")
     stick["fstype"] = "vfat"
@@ -76,6 +81,7 @@ def test_partitions(stick):
     assert "ext4:50G" in complete("init", "/dev/sdx", "-p", incomplete="ext4:")
     assert "ext4:100G" not in complete("init", "/dev/sdx", "-p", incomplete="ext4:")
     assert set(complete("init", "--fs")) == set(disk.ISO_FORMATS)
+    assert "exfat:50G" in complete("init", "/dev/sdx", "--storage", incomplete="exfat:")
 
 
 def test_completers_are_silent_about_trouble(monkeypatch, capsys):
@@ -129,6 +135,8 @@ def test_choose_refuses_what_can_not_work(tmp_path, monkeypatch):
     monkeypatch.setattr(catalog, "size", lambda url: 6 * 2**30)
     with pytest.raises(Error, match="--fs vfat"):
         choose(("ubuntu",), "exfat")
+    with pytest.raises(Error, match="--fs ext4"):
+        choose(("alma9-xfce",), "btrfs")
     with pytest.raises(Error, match="4 GiB"):
         choose(("ubuntu",), "vfat")
     assert choose(("ubuntu",), "ext4")[0][1] == 6 * 2**30
@@ -136,13 +144,196 @@ def test_choose_refuses_what_can_not_work(tmp_path, monkeypatch):
         choose(("nonesuch",), "exfat")
 
 
+def test_choose_asks_for_missing_tools(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "_have", lambda need: need != "unsquashfs")
+    with pytest.raises(Error, match="nixos-minimal: first install: squashfs-tools"):
+        choose(("nixos-minimal",), "ext4")
+    file = tmp_path / "local.iso"
+    file.write_bytes(make_iso({"/nix-store.squashfs": ""}))
+    with pytest.raises(Error, match="local.iso: first install: squashfs-tools"):
+        choose((str(file),), "ext4")
+    assert all(tool in host.NEEDS_ISO for d in catalog.CATALOG.values() for tool in d.tools)
+
+
+def test_list_tells_requirements():
+    done = CliRunner().invoke(cli, ["list"])
+    lines = {line.split()[0]: line for line in done.stdout.splitlines()}
+    assert set(lines) == set(catalog.CATALOG)
+    assert lines["debian-xfce"].endswith("Debian Live Xfce")
+    assert lines["ubuntu"].endswith("  Secure Boot off, not on exfat")
+    assert lines["alma-kde"].endswith("  Secure Boot off, CPU with AVX2")
+    assert "BIOS" in done.stderr
+
+
 def test_init_can_be_declined(stick, monkeypatch):
-    monkeypatch.setattr(disk, "make", lambda *_: pytest.fail("erased"))
+    monkeypatch.setattr(disk, "partition_disk", lambda *_: pytest.fail("erased"))
     for name, value in (("missing_packages", []), ("writable", True), ("may_mount", True)):
         monkeypatch.setattr(host, name, lambda *_, value=value: value)
     stick["mountpoints"] = [None]
     done = CliRunner().invoke(cli, ["init", "/dev/sdx"], input="no\n")
     assert isinstance(done.exception, Error)
-    assert "now has /dev/sdx1" in done.output and "will get exfat" in done.output
+    assert "now has  /dev/sdx1" in done.output and "will get /dev/sdx1" in done.output
+    done = CliRunner().invoke(cli, ["init", "/dev/sdx", "--fs", "btrfs", "--storage", "exfat:40G"],
+                              input="no\n")
+    assert [line.split()[5] for line in done.output.splitlines() if "will get" in line] == [
+        "exfat", "vfat", "btrfs"]
     done = CliRunner().invoke(cli, ["init", "/dev/nvme0n1"])
+    assert isinstance(done.exception, Error)
+
+
+@pytest.fixture
+def ready(stick, monkeypatch):
+    """A host where init could run, and would be noticed."""
+    monkeypatch.setattr(disk, "partition_disk", lambda *_: pytest.fail("erased"))
+    monkeypatch.setattr(disk, "unmount_all", lambda *_: pytest.fail("unmounted"))
+    monkeypatch.setattr(catalog, "download", lambda *_: pytest.fail("downloaded"))
+    monkeypatch.setattr(catalog, "resolve",
+                        lambda name: catalog.Release(f"https://x.org/{name}-1.iso", ""))
+    monkeypatch.setattr(catalog, "size", lambda url: 3 * 2**30)
+    monkeypatch.setattr(host, "_have", lambda need: True)
+    monkeypatch.setattr(host, "writable", lambda device: True)
+    monkeypatch.setattr(host, "may_mount", lambda: True)
+
+
+def test_dry_run_tells_all_and_does_nothing(ready, tmp_path):
+    (tmp_path / "mine.iso").write_bytes(make_iso({"/boot/grub/grub.cfg": ""}))
+    done = CliRunner().invoke(cli, ["init", "-n", "--storage", "exfat:20G", "--fs", "btrfs",
+                                    "/dev/sdx", "arch", "debian-xfce", "mine.iso"])
+    assert done.exit_code == 0, done.output
+    for text in ("/dev/sdx: Fast Stick, 59.6 GiB", "now has  /dev/sdx1", f"mounted at {tmp_path}",
+                 "will get /dev/sdx1: 20.0 GiB exfat STORAGE\n",
+                 "will get /dev/sdx2: 0.1 GiB vfat BUSBI-BOOT, for GRUB\n",
+                 "will get /dev/sdx3: 39.5 GiB btrfs BUSBI, for ISOs\n",
+                 "download 3.0 GiB https://x.org/arch-1.iso", "copy     0.0 GiB mine.iso",
+                 "6.0 GiB to download in all", "about 33.5 GiB stays free", "nothing was changed"):
+        assert text in done.output, text
+    done = CliRunner().invoke(cli, ["init", "--dry-run", "--fs", "vfat", "/dev/sdx"])
+    assert "vfat BUSBI, for ISOs and GRUB" in done.output and "download" not in done.output
+
+
+def test_dry_run_tells_every_problem(ready, monkeypatch):
+    monkeypatch.setattr(host, "writable", lambda device: False)
+    monkeypatch.setattr(host, "_have", lambda need: need != "unsquashfs")
+    monkeypatch.setattr(catalog, "size", lambda url: 40 * 2**30)
+    done = CliRunner().invoke(cli, ["init", "-n", "/dev/sdx", "ubuntu", "nixos-minimal"])
+    assert isinstance(done.exception, Error) and "nothing was changed" in str(done.exception)
+    problems = [line for line in done.output.splitlines() if "Problem:" in line]
+    for text in ("may not write", "ubuntu: it can not boot", "squashfs-tools", "the ISOs need"):
+        assert sum(text in line for line in problems) == 1, text
+    assert len(problems) == 4
+
+
+@pytest.fixture
+def did(ready, tmp_path, monkeypatch):
+    """Let init run, but only take note of what it does."""
+    done = []
+
+    def note(name, result=None):
+        return lambda *_: done.append(name) or result
+    for name, result in (("unmount_all", None), ("partition_disk", None), ("make_filesystems", None),
+                         ("encrypt", []), ("install_files", None), ("sync", None),
+                         ("fstype", "exfat")):
+        monkeypatch.setattr(disk, name, note(name, result))
+
+    @contextlib.contextmanager
+    def mounted(node, run):
+        done.append(f"mount {node}")
+        try:
+            yield tmp_path
+        finally:
+            done.append(f"unmount {node}")
+    monkeypatch.setattr(disk, "mounted", mounted)
+    monkeypatch.setattr(catalog, "resolve", lambda name: catalog.Release(
+        {"arch": "https://x.org/archlinux-2026.12.01-x86_64.iso",
+         "grml-small": "https://x.org/grml-small-2026.12-amd64.iso"}[name], ""))
+    monkeypatch.setattr(catalog, "size", lambda url: 1)
+    monkeypatch.setattr(catalog, "download", lambda release, folder: done.append(release.filename))
+    return done
+
+
+INIT = ["init", "-y", "/dev/sdx", "arch", "grml-small", "-p", "luks:5G"]
+
+
+def test_init_does_the_steps_of_the_dry_run(did):
+    dry = CliRunner().invoke(cli, [*INIT, "-n"]).output
+    assert did == []
+    steps = re.findall(r"^ +\d+\. (.*)$", dry, re.M)
+    done = CliRunner().invoke(cli, INIT)
+    assert done.exit_code == 0, done.output
+    assert re.findall(r"^\[\d+/10\] (.*)$", done.output, re.M) == steps and len(steps) == 10
+    assert [name for name in did if name != "fstype"] == [
+        "unmount_all", "partition_disk", "make_filesystems", "encrypt",
+        "mount /dev/sdx2", "install_files", "unmount /dev/sdx2", "mount /dev/sdx1",
+        "archlinux-2026.12.01-x86_64.iso", "grml-small-2026.12-amd64.iso", "sync",
+        "unmount /dev/sdx1"]
+
+
+@pytest.mark.parametrize("module, name, number, left", [
+    (disk, "unmount_all", 1, "Nothing on it was changed"),
+    (disk, "make_filesystems", 3, "Run busbi init again"),
+    (disk, "install_files", 5, "Run busbi init again"),
+    (catalog, "download", 7, "busbi add -d /dev/sdx arch grml-small"),
+    (disk, "sync", 10, "busbi check --mount /dev/sdx")])
+def test_init_tells_what_a_failure_leaves(did, monkeypatch, module, name, number, left):
+    def fail(*_):
+        raise Error("it broke")
+    monkeypatch.setattr(module, name, fail)
+    error = str(CliRunner().invoke(cli, INIT).exception)
+    assert error.startswith("it broke\n") and f"step {number} of 10" in error and left in error
+    assert number < 6 or did[-1] == "unmount /dev/sdx1"
+
+
+def test_init_goes_on_without_the_encrypted_partition(did, monkeypatch):
+    monkeypatch.setattr(disk, "encrypt", lambda *_: ["/dev/sdx3"])
+    done = CliRunner().invoke(cli, INIT)
+    assert "sync" in did
+    assert isinstance(done.exception, Error)
+    assert "run: busbi check --mount /dev/sdx" in str(done.exception)
+
+
+def test_a_wrong_passphrase_is_no_failure(monkeypatch, capsys):
+    def fail(*_):
+        raise Error("no passphrase given was right")
+    monkeypatch.setattr(disk, "_format_luks", fail)
+    parts = disk.plan(2**27, "ext4", [disk.parse_part("luks:1G")])
+    assert disk.encrypt("/dev/sdx", parts, disk.Runner("direct")) == ["/dev/sdx3"]
+    assert "no passphrase" in capsys.readouterr().out
+
+
+@pytest.fixture
+def luks(ready, stick, monkeypatch):
+    """A stick with an encrypted partition.  Return what gets done to it."""
+    done = []
+    part = {**stick, "path": "/dev/sdx3", "label": "private", "fstype": "crypto_LUKS",
+            "mountpoints": [None]}
+    disk._lsblk("/dev/sdx")[0]["children"].append(part)
+    monkeypatch.setattr(disk, "mount", lambda node: done.append(f"mount {node}") or f"/media{node}")
+    monkeypatch.setattr(disk, "unlock", lambda node: "/dev/dm-5")
+    monkeypatch.setattr(disk, "opened", lambda node: "/dev/dm-5" if "mount /dev/dm-5" in done else None)
+    monkeypatch.setattr(disk, "is_blank", lambda node: False)
+    monkeypatch.setattr(disk, "format_opened", lambda node, label: done.append(f"format {node} {label}"))
+    monkeypatch.setattr(disk, "lock", lambda node: done.append(f"lock {node}"))
+    return done
+
+
+def test_check_mounts_all(luks):
+    done = CliRunner().invoke(cli, ["check", "--mount", "/dev/sdx"])
+    assert luks == ["mount /dev/sdx1", "mount /dev/sdx2", "mount /dev/dm-5"]
+    assert "private is mounted at /media/dev/dm-5" in done.output
+    assert "udisksctl lock -b /dev/sdx3" in done.output
+    assert "NO  GRUB is not installed" in done.output and done.exit_code
+
+
+@pytest.mark.parametrize("answer, does", [
+    ("yes", ["format /dev/dm-5 private", "mount /dev/dm-5"]), ("no", ["lock /dev/sdx3"])])
+def test_check_finishes_a_blank_container_if_told(luks, monkeypatch, answer, does):
+    monkeypatch.setattr(disk, "is_blank", lambda node: True)
+    CliRunner().invoke(cli, ["check", "--mount", "/dev/sdx"], input=f"{answer}\n")
+    assert luks[2:] == does
+
+
+def test_check_goes_on_after_a_wrong_passphrase(luks, monkeypatch):
+    monkeypatch.setattr(disk, "unlock", lambda node: None)
+    done = CliRunner().invoke(cli, ["check", "--mount", "/dev/sdx"])
+    assert luks == ["mount /dev/sdx1", "mount /dev/sdx2"] and "NO  /dev/sdx3" in done.output
     assert isinstance(done.exception, Error)

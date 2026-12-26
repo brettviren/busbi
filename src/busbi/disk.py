@@ -72,17 +72,22 @@ def owner() -> tuple[int, int]:
     return os.getuid(), os.getgid()
 
 
-def parse_part(text: str) -> Part:
-    """Parse FORMAT:SIZE[:LABEL], as in ext4:20G:work."""
+def parse_part(text: str, label: str | None = None) -> Part:
+    """Parse FORMAT:SIZE[:LABEL], as in ext4:20G:work.
+
+    The default label is as given, or else the format.
+    """
     fstype, _, rest = text.partition(":")
-    size, _, label = rest.partition(":")
+    size, _, named = rest.partition(":")
     match = re.fullmatch(r"(\d+)([MGT])", size.upper())
     if fstype not in FORMATS or not match:
         raise Error(f"bad partition {text!r}, want FORMAT:SIZE[:LABEL] with FORMAT "
                     f"one of {', '.join(FORMATS)} and SIZE like 500M or 20G")
-    label = label or fstype
+    label = named or label or fstype
     if not re.fullmatch(r"[\w.-]+", label) or len(label) > LABEL_MAX.get(fstype, 16):
         raise Error(f"bad label {label!r} for {fstype}")
+    if label in (LABEL, BOOT_LABEL):
+        raise Error(f"busbi needs the label {label} for itself")
     mib = int(match[1]) * {"M": 1, "G": 1024, "T": 1024**2}[match[2]]
     if mib < 32:
         raise Error(f"partition {text!r} is too small")
@@ -122,11 +127,17 @@ class Runner:
             call(command, stdin)
 
 
+def which(name: str) -> str:
+    """Find a program."""
+    program = shutil.which(name, path=PATH)
+    if program is None:
+        raise Error(f"{name} is not installed, see 'busbi check'")
+    return program
+
+
 def call(command: list[str], stdin: str | None = None, capture: bool = False) -> str:
     """Run a program to success, and return its output if captured."""
-    program = shutil.which(command[0], path=PATH)
-    if program is None:
-        raise Error(f"{command[0]} is not installed, see 'busbi check'")
+    program = which(command[0])
     done = subprocess.run([program, *command[1:]], input=stdin, text=True,
                           env={**os.environ, "PATH": PATH, "LC_ALL": "C.UTF-8"},
                           stdout=subprocess.PIPE if capture else None,
@@ -154,8 +165,8 @@ def _pluggable(node: dict) -> bool:
     return node["type"] == "disk" and (node["tran"] == "usb" or node["hotplug"])
 
 
-def disk(device: str) -> dict:
-    """Describe a whole disk that is safe to consider overwriting."""
+def usb_disk(device: str) -> dict:
+    """Describe a whole disk that is of a kind that busbi works with."""
     if not Path(device).is_block_device():
         raise Error(f"{device} is not a block device")
     node = _lsblk(device)[0]
@@ -163,6 +174,12 @@ def disk(device: str) -> dict:
         raise Error(f"{device} is a {node['type']}, not a whole disk")
     if not _pluggable(node):
         raise Error(f"{device} is not a USB or other hot-plug disk, refusing it")
+    return node
+
+
+def disk(device: str) -> dict:
+    """Describe a whole disk that is safe to consider overwriting."""
+    node = usb_disk(device)
     if node["ro"]:
         raise Error(f"{device} is read-only")
     if node["log-sec"] != SECTOR:
@@ -194,12 +211,20 @@ def find_partition(device: str | None) -> str:
     if not Path(device).is_block_device():
         raise Error(f"{device} is not a block device or directory")
     node = _lsblk(device)[0]
-    return partition(node["path"], 1) if node["type"] == "disk" else node["path"]
+    if node["type"] != "disk":
+        return node["path"]
+    return next((part["path"] for part in node.get("children", [])
+                 if part["label"] == LABEL), partition(node["path"], 1))
 
 
 def disk_of(node: str) -> str:
     """Name the disk that a partition is on."""
     return call(["lsblk", "-n", "-d", "-o", "PKNAME", "-p", node], capture=True).strip()
+
+
+def number_of(node: str) -> int:
+    """Tell the number of a partition on its disk."""
+    return int(re.search(r"\d+$", node)[0])
 
 
 def boot_number(device: str) -> int:
@@ -236,20 +261,34 @@ def partition(device: str, number: int) -> str:
 # Making the stick
 
 
-def plan(sectors: int, iso_format: str, extra: list[Part]) -> list[Part]:
+def plan(sectors: int, iso_format: str, extra: list[Part],
+         storage: Part | None = None) -> list[Part]:
     """List all partitions to make on a disk: for ISOs, to boot, and extra ones.
+
+    One for storage comes first if there is one, as Windows may show no other,
+    and that for ISOs then follows the one to boot.
 
     UEFI firmware can only read vfat, and so can GRUB until it has its modules.
     So any other file system for the ISOs needs a vfat partition for GRUB too.
     """
-    boot = [] if iso_format == "vfat" else [Part("vfat", BOOT_SECTORS, BOOT_LABEL)]
-    if len(boot) + len(extra) > 3:
-        raise Error(f"at most {3 - len(boot)} extra partitions are possible")
+    separate = iso_format != "vfat" or storage is not None
+    boot = [Part("vfat", BOOT_SECTORS, BOOT_LABEL)] if separate else []
+    first = [storage] if storage else []
+    if (most := 3 - len(boot) - len(first)) < len(extra):
+        raise Error(f"at most {most} extra partitions are possible with these options")
     end = min(sectors, 2**32) // ALIGN * ALIGN
-    room = end - ALIGN - sum(part.sectors for part in (*boot, *extra))
+    room = end - ALIGN - sum(part.sectors for part in (*first, *boot, *extra))
     if room < 2048 * 1024:
         raise Error("this leaves less than 1 GiB for the ISO partition")
-    return [Part(iso_format, room, LABEL), *boot, *extra]
+    isos = Part(iso_format, room, LABEL)
+    return [*first, *boot, isos, *extra] if first else [isos, *boot, *extra]
+
+
+def numbers(parts: list[Part]) -> tuple[int, int]:
+    """Tell the numbers of the partition with the ISOs, and of that with GRUB."""
+    labels = [part.label for part in parts]
+    isos = labels.index(LABEL) + 1
+    return isos, labels.index(BOOT_LABEL) + 1 if BOOT_LABEL in labels else isos
 
 
 def layout(parts: list[Part]) -> list[tuple[int, int, str]]:
@@ -306,17 +345,17 @@ def update_bios(device: str, number: int, runner: Runner) -> None:
     first = _extent(partition(device, 1))
     if first is None or first[0] < ALIGN:
         raise Error(f"{device} was not made by busbi, there is no room for GRUB")
-    extents = [_extent(partition(device, n)) for n in range(1, number + 1)]
+    extents = [_extent(partition(device, n)) for n in range(1, 5)]
     _install_bios(device, number, runner)
     _wait_for_partitions(device, [e for e in extents if e], runner)
 
 
 # The menu of a separate boot partition.  It hands over to the one that busbi
-# keeps with the ISOs, in the first partition of the same disk.
+# keeps with the ISOs, in another partition of the same disk.
 BOOT_MENU = """\
 regexp --set=1:busbi_disk '^([^,]+),' "$root"
-if [ -f "($busbi_disk,msdos1)/boot/grub/grub.cfg" ]; then
-    set root="$busbi_disk,msdos1"
+if [ -f "($busbi_disk,msdosNUMBER)/boot/grub/grub.cfg" ]; then
+    set root="$busbi_disk,msdosNUMBER"
     configfile "($root)/boot/grub/grub.cfg"
 else
     echo 'GRUB can not read the partition with the ISOs.'
@@ -328,10 +367,10 @@ fi
 """
 
 
-def install_files(top: Path, separate: bool) -> None:
+def install_files(top: Path, isos: int | None = None) -> None:
     """Copy GRUB's files, and GRUB for UEFI, to a partition mounted at top.
 
-    It is either separate from the one with the ISOs or the same.
+    If the ISOs are not in that same partition, give the number of theirs.
     """
     copies = {source: top / target for source, target in EFI_FILES.items()}
     copies[GRUB_FONT] = top / "boot/grub/fonts" / GRUB_FONT.name
@@ -342,8 +381,8 @@ def install_files(top: Path, separate: bool) -> None:
     for folder in {config.parent, *(target.parent for target in copies.values())}:
         folder.mkdir(parents=True, exist_ok=True)
     config.write_text("set prefix=($root)/boot/grub\nconfigfile $prefix/grub.cfg\n")
-    if separate:
-        (top / "boot/grub/grub.cfg").write_text(BOOT_MENU)
+    if isos:
+        (top / "boot/grub/grub.cfg").write_text(BOOT_MENU.replace("NUMBER", str(isos)))
     # udisks mounts vfat such that each close of a new file sleeps for 0.1 s.
     # That is a minute in all, unless the files are written side by side.
     with ThreadPoolExecutor(32) as pool:
@@ -418,6 +457,53 @@ def _udisks_format(node: str, part: Part) -> None:
                  "label", "s", part.label, "take-ownership", "b", "true")
 
 
+TRIES = 3
+
+
+def unlock(node: str) -> str | None:
+    """Open a LUKS container, and name what appears.  None if no passphrase was right.
+
+    This is by udisks, for without root nothing else can.  It asks for the
+    passphrase itself.
+    """
+    _wait_for_udisks(node, "Encrypted")
+    for _ in range(TRIES):
+        done = subprocess.run([which("udisksctl"), "unlock", "-b", node],
+                              stdout=subprocess.PIPE, text=True)
+        if match := re.search(r" as (/dev/[\w-]+)", done.stdout):
+            return match[1]
+    return None
+
+
+def lock(node: str) -> None:
+    """Close a LUKS container."""
+    call(["udisksctl", "lock", "-b", node], capture=True)
+
+
+def opened(node: str) -> str | None:
+    """Name the content of a LUKS container, if it is open."""
+    return next((child["path"] for child in _lsblk(node)[0].get("children", [])), None)
+
+
+def is_blank(node: str) -> bool:
+    """Tell if there is nothing known on a device, once udisks had time to look."""
+    for attempt in range(10):
+        with contextlib.suppress(Error):
+            call(["udevadm", "settle", "--timeout=5"], capture=True)
+        if format_of(node):
+            return False
+        if attempt == 5:
+            with contextlib.suppress(Error):
+                _udisks_call(_udisks_object(node), "Rescan", "a{sv}", "0")
+        time.sleep(0.3)
+    return True
+
+
+def format_opened(node: str, label: str) -> None:
+    """Make the file system in an open LUKS container."""
+    _udisks_format(node, Part("ext4", 0, label))
+
+
 def _format_luks(node: str, part: Part, runner: Runner) -> None:
     """Make an ext4 file system in a LUKS container.
 
@@ -436,17 +522,14 @@ def _format_luks(node: str, part: Part, runner: Runner) -> None:
     # udisks can open the container.
     print(f"\nChoose a passphrase for {node}.")
     call([*make, "--disable-locks"])
-    _wait_for_udisks(node, "Encrypted")
     print("Repeat it to open the container.")
-    program = shutil.which("udisksctl", path=PATH)
-    done = subprocess.run([program, "unlock", "-b", node], stdout=subprocess.PIPE, text=True)
-    match = re.search(r" as (/dev/[\w-]+)", done.stdout)
-    if done.returncode or not match:
-        raise Error(f"could not open {node}")
+    content = unlock(node)
+    if content is None:
+        raise Error("no passphrase given was right")
     try:
-        _udisks_format(match[1], part._replace(fstype="ext4"))
+        format_opened(content, part.label)
     finally:
-        call(["udisksctl", "lock", "-b", node], capture=True)
+        lock(node)
 
 
 def _mkfs(part: Part, node: str, tmp: Path) -> list[str]:
@@ -460,16 +543,24 @@ def _mkfs(part: Part, node: str, tmp: Path) -> list[str]:
     return [arg.format(**values) for arg in FORMATS[part.fstype][1]] + [node]
 
 
-def make(device: str, parts: list[Part], runner: Runner) -> None:
-    """Partition and format a disk, and make it boot GRUB on BIOS."""
+def partition_disk(device: str, parts: list[Part], runner: Runner) -> None:
+    """Partition a disk, and make it boot GRUB on BIOS."""
     table = layout(parts)
     sfdisk = ["sfdisk", "--quiet", "--wipe", "always", "--wipe-partitions", "always"]
     if runner.rootless:  # only root may make the kernel read the table, but udev will
         sfdisk += ["--no-reread", "--no-tell-kernel"]
     runner.run([*sfdisk, device], stdin=table_script(table))
-    _install_bios(device, 2 if parts[0].fstype != "vfat" else 1, runner)
+    _install_bios(device, numbers(parts)[1], runner)
     _wait_for_partitions(device, [(start, size) for start, size, _ in table], runner)
-    nodes = [(partition(device, number), part) for number, part in enumerate(parts, 1)]
+
+
+def _nodes(device: str, parts: list[Part]) -> list[tuple[str, Part]]:
+    return [(partition(device, number), part) for number, part in enumerate(parts, 1)]
+
+
+def make_filesystems(device: str, parts: list[Part], runner: Runner) -> None:
+    """Make the file systems of a partitioned disk, but for encrypted ones."""
+    nodes = _nodes(device, parts)
     # Even with write access to a device mkfs.xfs insists on being root.
     by_udisks = ("xfs",) if runner.rootless else ()
     with tempfile.TemporaryDirectory(prefix="busbi-") as tmp:
@@ -478,8 +569,19 @@ def make(device: str, parts: list[Part], runner: Runner) -> None:
     for node, part in nodes:
         if part.fstype in by_udisks:
             _udisks_format(node, part)
+
+
+def encrypt(device: str, parts: list[Part], runner: Runner) -> list[str]:
+    """Make the encrypted partitions.  Return those that could not be finished."""
+    unfinished = []
+    for node, part in _nodes(device, parts):
         if part.fstype == "luks":
-            _format_luks(node, part, runner)
+            try:
+                _format_luks(node, part, runner)
+            except Error as err:
+                print(f"{node} is not finished: {err}\nGoing on with the rest.")
+                unfinished.append(node)
+    return unfinished
 
 
 # Mounting
@@ -499,6 +601,28 @@ def _unmount(node: str, mount: str, runner: Runner) -> None:
         runner.run(["umount", mount])
 
 
+def _udisks_mount(node: str) -> bool:
+    """Mount a partition by udisks, and tell if that was not done by others meanwhile."""
+    _wait_for_udisks(node, "Filesystem")
+    try:
+        call(["udisksctl", "mount", "-b", node], capture=True)
+    except Error:
+        if mount_of(node) is None:  # else the desktop was faster
+            raise
+        return False
+    return True
+
+
+def mount(node: str) -> str:
+    """Mount a partition to stay so, unless it is already, and tell where."""
+    if mount_of(node) is None:
+        _udisks_mount(node)
+    where = mount_of(node)
+    if where is None:
+        raise Error(f"{node} did not get mounted")
+    return where
+
+
 @contextlib.contextmanager
 def mounted(node: str, runner: Runner) -> Iterator[Path]:
     """Mount a partition, unless it is already, for the current user."""
@@ -506,13 +630,7 @@ def mounted(node: str, runner: Runner) -> Iterator[Path]:
     ours = mount is None
     if ours:
         if runner.rootless:
-            _wait_for_udisks(node, "Filesystem")
-            try:
-                call(["udisksctl", "mount", "-b", node], capture=True)
-            except Error:
-                if mount_of(node) is None:  # else the desktop was faster
-                    raise
-                ours = False
+            ours = _udisks_mount(node)
         else:
             made = tempfile.mkdtemp(prefix="busbi-")
             uid, gid = owner()

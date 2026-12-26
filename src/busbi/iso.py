@@ -6,9 +6,11 @@ the small boot configuration files on a Linux live ISO.
 
 import fnmatch
 import struct
+import zlib
 from typing import BinaryIO, Iterator, NamedTuple
 
 SECTOR = 2048
+ZISOFS = bytes.fromhex("37e45396c9dbd607")  # starts a compressed file
 
 
 class IsoError(Exception):
@@ -20,6 +22,16 @@ class Entry(NamedTuple):
     is_dir: bool
     extent: int
     size: int
+
+
+def _inflated(data: bytes) -> bytes:
+    """Undo zisofs, by which mkisofs and the like compress single files."""
+    size, header, shift = struct.unpack_from("<IBB", data, 8)
+    count = -(-size >> shift)
+    ends = struct.unpack_from(f"<{count + 1}I", data, header * 4)
+    blocks = (zlib.decompress(data[start:end]) if end > start else bytes(1 << shift)
+              for start, end in zip(ends, ends[1:]))
+    return b"".join(blocks)[:size]
 
 
 class Iso:
@@ -99,13 +111,34 @@ class Iso:
     def exists(self, path: str) -> bool:
         return self._find(path) is not None
 
-    def read_text(self, path: str) -> str | None:
-        """Return the text of a file, or None if there is no such file."""
+    def offset(self, path: str) -> int:
+        """Tell where in the image the content of a file starts."""
+        entry = self._find(path)
+        if entry is None:
+            raise IsoError(f"no {path}")
+        return entry.extent * SECTOR
+
+    def read(self, path: str) -> bytes | None:
+        """Return the content of a file, or None if there is no such file."""
         entry = self._find(path)
         if entry is None or entry.is_dir:
             return None
-        data = self._read(entry.extent * SECTOR, min(entry.size, 1 << 20))
-        return data.decode("utf-8", "replace")
+        data = self._read(entry.extent * SECTOR, entry.size)
+        return _inflated(data) if data.startswith(ZISOFS) else data
+
+    def read_text(self, path: str) -> str | None:
+        """Return the text of a file, or None if there is no such file."""
+        data = self.read(path)
+        return None if data is None else data.decode("utf-8", "replace")
+
+    def walk(self, path: str) -> Iterator[str]:
+        """Yield the absolute paths of all files below a directory."""
+        top = self._find(path)
+        for entry in self._list(top) if top and top.is_dir else []:
+            if entry.is_dir:
+                yield from self.walk(f"{path}/{entry.name}")
+            else:
+                yield f"{path}/{entry.name}"
 
     def glob(self, pattern: str) -> Iterator[str]:
         """Yield absolute paths matching a pattern, component by component."""

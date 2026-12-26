@@ -2,6 +2,7 @@
 
 import os
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
 
 from . import Error, disk
@@ -21,6 +22,10 @@ NEEDS_FORMAT = {"luks": ("cryptsetup", "cryptsetup-bin"),
                 "btrfs": ("mkfs.btrfs", "btrfs-progs"),
                 "xfs": ("mkfs.xfs", "xfsprogs"),
                 "exfat": ("mkfs.exfat", "exfatprogs")}
+
+# What some ISOs need, see Distro.tools.
+NEEDS_ISO = {"busybox": "busybox", "unsquashfs": "squashfs-tools", "zstd": "zstd",
+             "gpgv": "gpgv"}
 
 PACKAGES = """\
 apt install fdisk dosfstools exfatprogs e2fsprogs udisks2 polkitd cryptsetup-bin \\
@@ -70,6 +75,11 @@ def missing_packages(mode: str, formats: list[str]) -> list[str]:
         needs += NEEDS_ROOTLESS.items()
     needs += [NEEDS_FORMAT[name] for name in formats if name in NEEDS_FORMAT]
     return sorted({package for need, package in needs if not _have(need)})
+
+
+def missing_tools(tools: Iterable[str]) -> list[str]:
+    """List the packages to install before adding ISOs that need some programs."""
+    return sorted({NEEDS_ISO[tool] for tool in tools if not _have(tool)})
 
 
 def writable(device: str) -> bool:

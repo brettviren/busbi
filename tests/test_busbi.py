@@ -1,15 +1,19 @@
+import gzip
 import io
+import lzma
 import shutil
 import struct
+import subprocess
+import zlib
 from pathlib import Path
 
 import pytest
 
-from busbi import Error, catalog, disk, host, menu
-from busbi.iso import SECTOR, Iso, IsoError
+from busbi import Error, catalog, disk, early, host, menu
+from busbi.iso import SECTOR, ZISOFS, Iso, IsoError
 
 
-def make_iso(files: dict[str, str]) -> bytes:
+def make_iso(files: dict[str, str | bytes]) -> bytes:
     """Build a minimal ISO 9660 image with Rock Ridge names."""
     tree: dict = {}
     for path, text in files.items():
@@ -17,7 +21,7 @@ def make_iso(files: dict[str, str]) -> bytes:
         here = tree
         for folder in folders:
             here = here.setdefault(folder, {})
-        here[name] = text.encode()
+        here[name] = text.encode() if isinstance(text, str) else text
     blocks: list[bytes] = [bytes(SECTOR)] * 17
 
     def record(raw: bytes, extent: int, size: int, is_dir: bool, name: str = "") -> bytes:
@@ -75,6 +79,19 @@ def test_iso_rejects_other_files():
         Iso(io.BytesIO(b"x" * 100_000))
 
 
+def test_iso_inflates_zisofs():
+    data = b"some text " * 9000
+    blocks = [zlib.compress(data[at:at + 2**15]) for at in range(0, len(data), 2**15)]
+    ends = [16 + 4 * (len(blocks) + 1)]
+    for block in blocks:
+        ends.append(ends[-1] + len(block))
+    packed = (ZISOFS + struct.pack("<IBBxx", len(data), 4, 15)
+              + struct.pack(f"<{len(ends)}I", *ends) + b"".join(blocks))
+    image = iso({"/gnu/a": packed, "/gnu/store/b": "plain"})
+    assert image.read("/gnu/a") == data
+    assert sorted(image.walk("/gnu")) == ["/gnu/a", "/gnu/store/b"]
+
+
 FEDORA = """\
 menuentry "Start" {
 \tlinux ($root)/boot/x86_64/loader/linux quiet root=live:CDLABEL=F rd.live.image
@@ -99,6 +116,13 @@ def test_menu_that_does_not_is_corrected(line, argument):
     text, changed = menu.corrected(iso({"/g.cfg": line}), "/g.cfg")
     kernel, rest = line.split(" ", 2)[1:]
     assert changed and text == f"linux {kernel} {argument}${{iso_path}} {rest}\n"
+
+
+def test_commands_for_efi_only_are_replaced():
+    text = "\tlinuxefi /l root=live:CDLABEL=A rd.live.image\n\tinitrdefi /i\n"
+    assert menu.corrected(iso({"/g.cfg": text}), "/g.cfg") == (
+        "\tlinux /l iso-scan/filename=${iso_path} root=live:CDLABEL=A rd.live.image\n"
+        "\tinitrd /i\n", True)
 
 
 def test_other_kernels_are_left_alone():
@@ -139,6 +163,88 @@ def test_update_follows_the_iso_files(tmp_path, capsys):
     assert not fixed.exists()
 
 
+GUIX = """\
+menuentry "GNU Guix" {
+  linux /gnu/store/x/bzImage root=1234 gnu.load=/gnu/store/y/boot quiet
+  initrd  /gnu/store/z/initrd.cpio.gz
+}
+menuentry "Other" {
+  linux /memtest
+  initrd /other
+}
+"""
+
+
+def module(depends: str) -> bytes:
+    return b"\x7fELF\0license=GPL\0depends=" + depends.encode() + b"\0name=x\0"
+
+
+def make_guix(**changes) -> bytes:
+    top = "/gnu/store/x-linux-libre-6.1/lib/modules/6.1-gnu"
+    return make_iso({
+        "/boot/grub/grub.cfg": GUIX,
+        f"{top}/modules.builtin": "kernel/fs/ext4/ext4.ko\n",
+        f"{top}/kernel/usb-storage.ko": module(""), f"{top}/kernel/uas.ko": module("usb-storage"),
+        f"{top}/kernel/raid6_pq.ko.gz": gzip.compress(module("")),
+        f"{top}/kernel/btrfs.ko.xz": lzma.compress(module("raid6-pq,uas")),
+        f"{top}/kernel/unrelated.ko": module(""), **changes})
+
+
+@pytest.fixture
+def busybox(monkeypatch):
+    monkeypatch.setattr(early, "_busybox", lambda: {"/busbi/busybox": b"box"})
+
+
+def unpack(image: bytes, folder: Path) -> dict[str, bytes]:
+    """Unpack an initrd with the real program."""
+    folder.mkdir()
+    subprocess.run(["cpio", "-id", "--quiet"], input=gzip.decompress(image), cwd=folder, check=True)
+    return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+@pytest.mark.skipif(not shutil.which("cpio"), reason="no cpio")
+def test_disk_only_isos_get_an_initrd(tmp_path, busybox):
+    (tmp_path / "iso").mkdir()
+    name = "guix-system-install-1.5.0.x86_64-linux.iso"
+    (tmp_path / "iso" / name).write_bytes(make_guix())
+    assert menu.update(tmp_path, "btrfs") == ["Guix System 1.5.0"]
+    text = (tmp_path / f"boot/grub/busbi/{name}.cfg").read_text()
+    assert f"bzImage {early.ARGUMENTS} root=1234" in text
+    assert "initrd.cpio.gz $busbi_early\n" in text and "initrd /other\n" in text
+    assert f'busbi_early="($busbi_root)/boot/grub/busbi/{name}.img"' in text
+
+    image = tmp_path / f"boot/grub/busbi/{name}.img"
+    files = unpack(image.read_bytes(), tmp_path / "out")
+    modules = "busbi/modules/6.1-gnu"
+    assert files[f"{modules}/order"].decode().split() == [
+        "usb_storage.ko", "uas.ko", "raid6_pq.ko", "btrfs.ko"]
+    assert files[f"{modules}/btrfs.ko"] == module("raid6-pq,uas")
+    assert f"/busbi/stick/iso/{name}" in files["busbi/init"].decode()
+    assert "mount -t btrfs" in files["busbi/init"].decode()
+
+    (tmp_path / "iso" / name).unlink()
+    menu.update(tmp_path, "btrfs")
+    assert not image.exists()
+
+
+def test_disk_only_iso_needs_a_kernel_that_reads_the_stick(tmp_path, busybox, capsys):
+    (tmp_path / "iso").mkdir()
+    (tmp_path / "iso/guix.iso").write_bytes(make_guix())
+    assert menu.update(tmp_path, "ext4") == ["guix"]  # it is built in
+    assert menu.update(tmp_path, "xfs") == []
+    assert "can not read xfs" in capsys.readouterr().err
+
+
+def test_nixos_is_told_apart_though_it_takes_iso_path():
+    line = "linux /boot//nix/store/k/bzImage ${isoboot} init=/nix/store/s/init root=fstab\n"
+    text, changed = menu.corrected(iso({"/g.cfg": line}), "/g.cfg")
+    assert changed and early.ARGUMENTS in text
+
+
+def test_init_is_valid_shell():
+    subprocess.run(["sh", "-n"], input=early.INIT, text=True, check=True)
+
+
 SECTORS = 242147328
 
 
@@ -157,6 +263,27 @@ def test_partitions_fill_the_disk_in_order(iso_format, labels, kinds):
     for (start, size, _), (following, *_) in zip(table, table[1:]):
         assert start + size == following and following % 2048 == 0
     assert SECTORS - 2048 < sum(table[-1][:2]) <= SECTORS
+
+
+@pytest.mark.parametrize("iso_format", ["btrfs", "vfat"])
+def test_storage_comes_first(iso_format):
+    storage = disk.parse_part("exfat:40G", "STORAGE")
+    extra = [disk.parse_part("luks:5G")]
+    parts = disk.plan(SECTORS, iso_format, extra, storage)
+    assert [part.label for part in parts] == ["STORAGE", "BUSBI-BOOT", "BUSBI", "luks"]
+    assert disk.numbers(parts) == (3, 2)
+    assert disk.numbers(disk.plan(SECTORS, "exfat", extra)) == (1, 2)
+    assert disk.numbers(disk.plan(SECTORS, "vfat", extra)) == (1, 1)
+    with pytest.raises(Error, match="at most 1"):
+        disk.plan(SECTORS, iso_format, extra * 2, storage)
+
+
+def test_boot_menu_goes_to_the_iso_partition(tmp_path, monkeypatch):
+    monkeypatch.setattr(disk, "EFI_FILES", {})
+    monkeypatch.setattr(disk, "GRUB_FONT", Path(__file__))
+    disk.install_files(tmp_path, 3)
+    text = (tmp_path / "boot/grub/grub.cfg").read_text()
+    assert "msdos3)/boot/grub/grub.cfg" in text and "NUMBER" not in text
 
 
 def test_too_much_for_the_disk():
@@ -185,7 +312,8 @@ def test_file_systems_can_be_made(name, tmp_path):
 
 
 @pytest.mark.parametrize("text", ["ext4", "ext4:20", "ntfs:2G", "ext4:2G:a b",
-                                  "vfat:2G:much-too-long", "exfat:2G:much-too-long", "ext4:1M"])
+                                  "vfat:2G:much-too-long", "exfat:2G:much-too-long", "ext4:1M",
+                                  "exfat:2G:BUSBI"])
 def test_bad_partitions(text):
     with pytest.raises(Error):
         disk.parse_part(text)
@@ -203,6 +331,16 @@ def test_casper_is_left_out_on_exfat(tmp_path, capsys):
     assert menu.update(tmp_path, "exfat") == []
     assert "--fs vfat" in capsys.readouterr().err
     assert menu.update(tmp_path, "ext4") == ["Ubuntu LTS 26.04"]
+
+
+def test_alma9_is_left_out_on_btrfs(tmp_path, capsys):
+    (tmp_path / "iso").mkdir()
+    for name in ("9.9", "9-latest", "10.3"):
+        (tmp_path / f"iso/AlmaLinux-{name}-x86_64-Live-GNOME.iso").write_bytes(
+            make_iso({"/EFI/BOOT/grub.cfg": FEDORA}))
+    assert menu.update(tmp_path, "btrfs") == ["AlmaLinux GNOME 10.3"]
+    assert capsys.readouterr().err.count("--fs ext4") == 2
+    assert len(menu.update(tmp_path, "xfs")) == 3
 
 
 def test_lsblk_nests_partitions():
@@ -237,6 +375,8 @@ def test_stick_is_found_by_label(monkeypatch):
     fake_lsblk(monkeypatch, children=[part(label="other"),
                                       part(path="/dev/sdx2", label=disk.LABEL)])
     assert disk.find_partition(None) == "/dev/sdx2"
+    assert disk.find_partition("/dev/sdx") == "/dev/sdx2"
+    assert disk.number_of("/dev/sdx2") == 2 and disk.number_of("/dev/mmcblk0p3") == 3
     fake_lsblk(monkeypatch, tran="nvme", hotplug=False, children=[part(label=disk.LABEL)])
     with pytest.raises(Error, match="found 0"):
         disk.find_partition(None)
@@ -264,6 +404,9 @@ def test_latest_orders_by_version():
     pattern = catalog.CATALOG["ubuntu-server"].pattern
     assert catalog._latest(names, pattern) == names[1]
     assert catalog._latest([], pattern) is None
+    names = [f"AlmaLinux-{v}-x86_64-Live-KDE.iso" for v in ("10-latest", "10.3", "10.2", "9.9")]
+    assert catalog._latest(names, catalog.CATALOG["alma-kde"].pattern) == names[1]
+    assert catalog._latest(names, catalog.CATALOG["alma9-kde"].pattern) == names[3]
 
 
 class Reply(io.BytesIO):
@@ -292,7 +435,68 @@ def test_download_resumes_and_verifies(tmp_path, monkeypatch, honours_range):
     assert [p.name for p in tmp_path.iterdir()] == ["a.iso"]
 
 
+@pytest.mark.parametrize("good", [True, False])
+def test_download_verifies_a_signature(tmp_path, monkeypatch, good):
+    asked = []
+    monkeypatch.setattr(catalog, "_open", lambda url, headers=None: Reply(b"iso"))
+    monkeypatch.setattr(catalog, "_get_bytes", lambda url: asked.append(url) or b"x")
+    monkeypatch.setattr(disk, "which", lambda name: name)
+    monkeypatch.setattr(catalog, "_signed", lambda path, *_: good and path.read_bytes() == b"iso")
+    release = catalog.Release("https://example.org/a.iso", None, "https://example.org/a.iso.sig")
+    if good:
+        assert catalog.download(release, tmp_path).read_bytes() == b"iso"
+    else:
+        with pytest.raises(Error, match="bad signature"):
+            catalog.download(release, tmp_path)
+        assert not list(tmp_path.iterdir())
+    assert asked == [release.signature, f"{catalog.GNU}gnu-keyring.gpg"]
+
+
+def test_nixos_and_guix_are_found(monkeypatch):
+    name = "nixos-minimal-26.11.3468.a70507a5bf7d-x86_64-linux.iso"
+    channel = "https://channels.nixos.org/nixos-{}/latest-nixos-minimal-x86_64-linux.iso"
+    pages = {"https://nixos.org/download/": "".join(
+                 f'<a href="{channel.format(v)}"><a href="{channel.format(v)}.sha256">'
+                 for v in ("26.05", "26.11")),
+             f"https://releases.nixos.org/x/{name}.sha256": f"{'a' * 64}  {name}",
+             "https://ftp.gnu.org/gnu/guix/": "".join(
+                 f'<a href="guix-system-install-{v}">' for v in (
+                     "1.4.0.x86_64-linux.iso", "1.5.0.x86_64-linux.iso", "1.5.0.x86_64-linux.iso.sig",
+                     "1.6.0.aarch64-linux.iso"))}
+
+    def follow(url):
+        assert url == channel.format("26.11")
+        reply = Reply(b"")
+        reply.url = f"https://releases.nixos.org/x/{name}"
+        return reply
+    monkeypatch.setattr(catalog, "_get", pages.__getitem__)
+    monkeypatch.setattr(catalog, "_open", follow)
+    assert catalog.resolve("nixos-minimal") == (f"https://releases.nixos.org/x/{name}", "a" * 64, None)
+    assert catalog.title(name) == "NixOS minimal 26.11.3468"
+    guix = catalog.resolve("guix")
+    assert guix.filename == "guix-system-install-1.5.0.x86_64-linux.iso"
+    assert guix.sha256 is None and guix.signature == guix.url + ".sig"
+
+
 def test_readme_has_the_host_setup():
     readme = (Path(__file__).parent.parent / "README.md").read_text()
     for text in (host.PACKAGES, host.DESKTOP, host.HEADLESS):
         assert text in readme
+
+
+def test_menus_with_pictures_stay_in_text_mode_on_bios():
+    def fixed(files):
+        with io.BytesIO(make_iso(files)) as fobj:
+            return menu.corrected(Iso(fobj), "/boot/grub/grub.cfg")
+    config = "set gfxmode=800x600\nsource /boot/grub/theme.cfg\nterminal_output gfxterm\n"
+    text, changed = fixed({"/boot/grub/grub.cfg": "source /boot/grub/config.cfg\n",
+                           "/boot/grub/config.cfg": config,
+                           "/boot/grub/theme.cfg": "    set theme=/boot/theme.txt\n"})
+    assert changed and text.rstrip().splitlines()[-5:] == [
+        'if [ "$grub_platform" = "pc" ]; then', '    set gfxpayload="$gfxmode"',
+        "else", "    terminal_output gfxterm", "fi"]
+    text, changed = fixed({"/boot/grub/grub.cfg": "terminal_output gfxterm\n"
+                           "if background_image /x.png; then\n  true\nfi\n"})
+    assert changed and '= "pc"' in text
+    # Graphics as such are fine.
+    assert not fixed({"/boot/grub/grub.cfg": "terminal_output gfxterm\n"})[1]
